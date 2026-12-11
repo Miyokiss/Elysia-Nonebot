@@ -218,6 +218,8 @@ def parse_exact_image_dimensions(value: str) -> ImageDimensions | None:
 def image_size_validation_error(
     dimensions: ImageDimensions,
     provider_kind: ImageGenerationProviderKind,
+    *,
+    animated_gif: bool = False,
 ) -> str | None:
     if (
         type(dimensions.width) is not int
@@ -226,6 +228,14 @@ def image_size_validation_error(
         return "宽高必须是整数"
     if dimensions.width <= 0 or dimensions.height <= 0:
         return "宽高必须大于 0"
+
+    if animated_gif:
+        if (
+            dimensions.width % GPT_IMAGE_EDGE_MULTIPLE
+            or dimensions.height % GPT_IMAGE_EDGE_MULTIPLE
+        ):
+            return f"GIF 宽高必须是 {GPT_IMAGE_EDGE_MULTIPLE}px 的倍数"
+        return None
 
     if provider_kind is ImageGenerationProviderKind.SEEDREAM:
         if (
@@ -261,6 +271,8 @@ def validate_requested_dimensions(
         ImageGenerationProviderKind.GPT,
         ImageGenerationProviderKind.SEEDREAM,
     ),
+    *,
+    animated_gif: bool = False,
 ) -> None:
     if dimensions is None:
         return
@@ -273,7 +285,9 @@ def validate_requested_dimensions(
         if provider_kind in checked_kinds:
             continue
         checked_kinds.add(provider_kind)
-        reason = image_size_validation_error(dimensions, provider_kind)
+        reason = image_size_validation_error(
+            dimensions, provider_kind, animated_gif=animated_gif
+        )
         if reason is None:
             return
         provider_name = (
@@ -732,16 +746,41 @@ class ImageGenerationClient:
     def validate_request(
         self,
         dimensions: ImageDimensions | None = None,
+        *,
+        animated_gif: bool = False,
     ) -> None:
-        self._validate_configuration()
-        self.validate_requested_dimensions(dimensions)
+        if animated_gif:
+            self._validate_configuration(self._gif_providers(), animated_gif=True)
+            validate_requested_dimensions(
+                dimensions, (ImageGenerationProviderKind.GPT,), animated_gif=True
+            )
+        else:
+            self._validate_configuration(self.providers)
+            self.validate_requested_dimensions(dimensions)
 
-    def _validate_configuration(self) -> None:
-        if not self.size:
-            raise ImageGenerationConfigurationError("未配置生图尺寸")
-        if not self.seedream_size:
-            raise ImageGenerationConfigurationError("未配置 Seedream 生图尺寸")
+    def _gif_providers(self) -> tuple[ImageGenerationProvider, ...]:
+        providers = []
         for provider in self.providers:
+            model = provider.model.rsplit("/", 1)[-1].casefold()
+            if provider.kind is ImageGenerationProviderKind.GPT and (
+                model == "gpt-image-2.6" or model.startswith("gpt-image-2.6-")
+            ):
+                providers.append(provider)
+        if not providers:
+            raise ImageGenerationConfigurationError("GIF 生图需要配置 GPT Image 2.6")
+        return tuple(providers)
+
+    def _validate_configuration(
+        self,
+        providers: tuple[ImageGenerationProvider, ...],
+        *,
+        animated_gif: bool = False,
+    ) -> None:
+        if not animated_gif and not self.size:
+            raise ImageGenerationConfigurationError("未配置生图尺寸")
+        if not animated_gif and not self.seedream_size:
+            raise ImageGenerationConfigurationError("未配置 Seedream 生图尺寸")
+        for provider in providers:
             if not provider.model:
                 raise ImageGenerationConfigurationError("未配置生图模型")
             _validate_http_url(
@@ -752,6 +791,8 @@ class ImageGenerationClient:
                 raise ImageGenerationConfigurationError(
                     f"未配置 {provider.kind.value} 生图 API 密钥"
                 )
+            if animated_gif:
+                continue
             configured_size = self._default_size_for_provider(provider)
             configured_dimensions = parse_exact_image_dimensions(configured_size)
             if configured_dimensions is not None:
@@ -783,10 +824,16 @@ class ImageGenerationClient:
         prompt: str,
         reference: ReferenceImage | Sequence[ReferenceImage] | None,
         dimensions: ImageDimensions | None = None,
+        animated_gif: bool = False,
     ) -> _GenerationPayload:
-        model = provider.model
         references = _normalize_reference_images(reference)
-        request_size = self._request_size_for_provider(provider, dimensions)
+        if animated_gif:
+            request_size = dimensions.api_value if dimensions else "auto"
+        else:
+            request_size = self._request_size_for_provider(provider, dimensions)
+        fields = {"model": provider.model, "prompt": prompt, "size": request_size}
+        if animated_gif:
+            fields["output_format"] = "gif"
         headers = {
             "Authorization": f"Bearer {provider.api_key}",
             "Accept": "application/json, image/*",
@@ -796,7 +843,7 @@ class ImageGenerationClient:
                 client,
                 f"{provider.base_url}/v1/images/generations",
                 headers=headers,
-                json={"model": model, "prompt": prompt, "size": request_size},
+                json=fields,
             )
         elif provider.kind is ImageGenerationProviderKind.SEEDREAM:
             encoded_images = [
@@ -809,14 +856,12 @@ class ImageGenerationClient:
                 f"{provider.base_url}/v1/images/generations",
                 headers=headers,
                 json={
-                    "model": model,
-                    "prompt": prompt,
+                    **fields,
                     "image": (
                         encoded_images[0]
                         if len(encoded_images) == 1
                         else encoded_images
                     ),
-                    "size": request_size,
                 },
             )
         else:
@@ -846,7 +891,7 @@ class ImageGenerationClient:
                 client,
                 f"{provider.base_url}/v1/images/edits",
                 headers=headers,
-                data={"model": model, "prompt": prompt, "size": request_size},
+                data=fields,
                 files=files,
             )
 
@@ -889,25 +934,30 @@ class ImageGenerationClient:
         *,
         reference: ReferenceImage | Sequence[ReferenceImage] | None,
         dimensions: ImageDimensions | None,
+        animated_gif: bool = False,
     ) -> GeneratedImage:
-        ordered_providers = tuple(
-            self.providers_by_model[model]
-            for model in self.balancer.next_order()
-        )
-        compatible_providers = tuple(
-            provider
-            for provider in ordered_providers
-            if dimensions is None
-            or image_size_validation_error(dimensions, provider.kind) is None
-        )
-        if not compatible_providers:
-            self.validate_requested_dimensions(dimensions)
-            raise InvalidImageSizeError("分辨率参数无效")
-        provider_scope = (
-            "所有"
-            if len(compatible_providers) == len(ordered_providers)
-            else "支持当前分辨率的"
-        )
+        if animated_gif:
+            compatible_providers = self._gif_providers()
+            provider_scope = "GIF "
+        else:
+            ordered_providers = tuple(
+                self.providers_by_model[model]
+                for model in self.balancer.next_order()
+            )
+            compatible_providers = tuple(
+                provider
+                for provider in ordered_providers
+                if dimensions is None
+                or image_size_validation_error(dimensions, provider.kind) is None
+            )
+            if not compatible_providers:
+                self.validate_requested_dimensions(dimensions)
+                raise InvalidImageSizeError("分辨率参数无效")
+            provider_scope = (
+                "所有"
+                if len(compatible_providers) == len(ordered_providers)
+                else "支持当前分辨率的"
+            )
 
         timeout = httpx.Timeout(self.timeout_seconds, connect=10.0)
         failures: list[str] = []
@@ -925,6 +975,7 @@ class ImageGenerationClient:
                         prompt=prompt,
                         reference=reference,
                         dimensions=dimensions,
+                        animated_gif=animated_gif,
                     )
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
                     failures.append(f"{model}: 连接失败")
@@ -938,6 +989,15 @@ class ImageGenerationClient:
                         "生图请求结果未知，已停止自动切换模型"
                     ) from exc
                 except ImageGenerationHTTPError as exc:
+                    if (
+                        animated_gif
+                        and exc.status_code in {400, 422}
+                        and exc.error_param == "size"
+                        and not exc.retryable
+                    ):
+                        raise InvalidImageSizeError(
+                            "当前分辨率超出 GIF 生成限制，请缩小尺寸或省略分辨率。"
+                        ) from exc
                     if not exc.retryable:
                         raise
                     failures.append(f"{model}: {exc}")
@@ -958,6 +1018,8 @@ class ImageGenerationClient:
                     else:
                         raise ImageGenerationError("生图接口未返回图片")
 
+                    if animated_gif and media_type != "image/gif":
+                        raise ImageGenerationError("生图接口未返回 GIF 图片")
                     extension = _extension_for_media_type(media_type)
                     return GeneratedImage(
                         content=content,
@@ -988,8 +1050,9 @@ class ImageGenerationClient:
         *,
         reference: ReferenceImage | Sequence[ReferenceImage] | None = None,
         dimensions: ImageDimensions | None = None,
+        animated_gif: bool = False,
     ) -> GeneratedImage:
-        self.validate_request(dimensions)
+        self.validate_request(dimensions, animated_gif=animated_gif)
         prompt = prompt.strip()
         if not prompt:
             raise ImageGenerationError("提示词不能为空")
@@ -1003,6 +1066,7 @@ class ImageGenerationClient:
                     prompt,
                     reference=references,
                     dimensions=dimensions,
+                    animated_gif=animated_gif,
                 ),
                 timeout=self.timeout_seconds,
             )

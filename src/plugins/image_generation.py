@@ -79,6 +79,7 @@ USAGE = (
     "/生图 [分辨率] 提示词\n"
     "/生图 参考图 [分辨率] 提示词（可附 1-4 张图或引用含图消息）\n"
     "/生图 自拍 [分辨率] [提示词]\n"
+    "提示词含 GIF 时生成动图。\n"
     "分辨率示例：1920x1088、横向4K、竖向4K"
 )
 SELFIE_PROMPT_PREFIX = (
@@ -87,6 +88,9 @@ SELFIE_PROMPT_PREFIX = (
 )
 DEFAULT_SELFIE_PROMPT = "自然光线，正对镜头，构图舒适。"
 _MODE_PATTERN = re.compile(r"^(参考图|图生图|自拍)(?:\s+|[：:，,]\s*|$)")
+_GIF_KEYWORD_PATTERN = re.compile(
+    r"(?<![a-z0-9_])gif(?![a-z0-9_])", re.IGNORECASE | re.ASCII
+)
 _ACTION_REFERENCE_INTENT_PATTERN = re.compile(
     r"动作|姿势|姿态|体态|站姿|坐姿|pose|posture|action",
     re.IGNORECASE,
@@ -267,6 +271,7 @@ class ImageGenerationRequest:
     mode: ImageGenerationMode
     prompt: str
     dimensions: ImageDimensions | None = None
+    animated_gif: bool = False
 
 
 @dataclass(frozen=True)
@@ -522,8 +527,10 @@ def _generation_completion_text(
     markdown: bool,
     image_url: str | None = None,
     image_dimensions: ImageDimensions | None = None,
+    animated_gif: bool = False,
 ) -> str:
     resolution = str(dimensions) if dimensions is not None else "默认"
+    title = "GIF 生成完成" if animated_gif else "生图完成"
     details = (
         ("版本", _public_model_version(model)),
         ("模式", _IMAGE_GENERATION_MODE_LABELS[mode]),
@@ -532,11 +539,11 @@ def _generation_completion_text(
         ("今日剩余", remaining_quota),
     )
     if not markdown:
-        return "生图完成\n" + "\n".join(
+        return f"{title}\n" + "\n".join(
             f"{label}：{value}" for label, value in details
         )
 
-    lines = ["## 生图完成", ""]
+    lines = [f"## {title}", ""]
     if image_url:
         display_dimensions = (
             image_dimensions
@@ -802,7 +809,8 @@ def parse_generation_request(
         mode = ImageGenerationMode.NATURAL
 
     prompt, dimensions = _extract_requested_dimensions(value)
-    return ImageGenerationRequest(mode, prompt, dimensions)
+    animated_gif = _GIF_KEYWORD_PATTERN.search(prompt) is not None
+    return ImageGenerationRequest(mode, prompt, dimensions, animated_gif=animated_gif)
 
 
 def find_reference_image_url(event: MessageEvent) -> str | None:
@@ -858,9 +866,10 @@ def _prompt_with_ordered_reference_roles(
     return combined if len(combined) <= MAX_PROMPT_LENGTH else None
 
 
-async def _send_progress_safely() -> None:
+async def _send_progress_safely(*, animated_gif: bool = False) -> None:
     try:
-        await generate_image.send("正在生成图片，请稍候。")
+        media = "GIF 动图" if animated_gif else "图片"
+        await generate_image.send(f"正在生成{media}，请稍候。")
     except (ActionFailed, NetworkError) as exc:
         logger.warning(
             f"生图进度提示发送失败: {_qq_send_error_detail(exc)}"
@@ -916,13 +925,20 @@ async def handle_generate_image(
             args.extract_plain_text(),
             has_reference_image=bool(reference_urls),
         )
-        image_generation_client.validate_request(request.dimensions)
+        image_generation_client.validate_request(
+            request.dimensions, animated_gif=request.animated_gif
+        )
     except InvalidImageSizeError as exc:
         await generate_image.finish(str(exc))
         return
     except ImageGenerationConfigurationError:
         logger.error("生图服务配置无效")
-        await generate_image.finish("生图服务尚未正确配置，请联系管理员。")
+        message = (
+            "GIF 生图需要配置支持动图的 GPT Image 2.6 渠道，请联系管理员。"
+            if request.animated_gif
+            else "生图服务尚未正确配置，请联系管理员。"
+        )
+        await generate_image.finish(message)
         return
     if (
         request.mode is ImageGenerationMode.REFERENCE
@@ -978,19 +994,24 @@ async def handle_generate_image(
         if quota_status is DailyQuotaStatus.USER_LIMIT_REACHED:
             await generate_image.finish("你今天的生图次数已用完，请明天再试。")
 
-        await _send_progress_safely()
+        await _send_progress_safely(animated_gif=request.animated_gif)
         generation_started_at = time.monotonic()
         result = await image_generation_client.generate(
             prompt,
             reference=reference,
             dimensions=request.dimensions,
+            animated_gif=request.animated_gif,
         )
         elapsed_seconds = time.monotonic() - generation_started_at
         output_dimensions = _generated_image_dimensions(
             result.content,
             fallback=request.dimensions,
         )
-        hosted_image = await _host_generated_image(result, output_dimensions)
+        hosted_image = (
+            None
+            if request.animated_gif
+            else await _host_generated_image(result, output_dimensions)
+        )
         if hosted_image is not None:
             _schedule_hosted_image_cleanup(hosted_image.object_key)
         remaining_quota = await _remaining_daily_quota_text(
@@ -1006,6 +1027,7 @@ async def handle_generate_image(
             markdown=True,
             image_url=hosted_image.url if hosted_image is not None else None,
             image_dimensions=output_dimensions,
+            animated_gif=request.animated_gif,
         )
         fallback_text = _generation_completion_text(
             model=result.model,
@@ -1014,6 +1036,7 @@ async def handle_generate_image(
             elapsed_seconds=elapsed_seconds,
             remaining_quota=remaining_quota,
             markdown=False,
+            animated_gif=request.animated_gif,
         )
         fallback_image = MessageSegment.file_image(
             result.content,

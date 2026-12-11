@@ -224,7 +224,7 @@ send_menu = [
             },
             {
                 "command": "/生图 [分辨率] 提示词",
-                "description": "Tips:支持自定义尺寸、参考图与自拍模式！~",
+                "description": "支持自定义尺寸、参考图与自拍。提示词含 GIF 可生成动图。",
             },
             {
                 "command": "/生图助手",

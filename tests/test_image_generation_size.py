@@ -802,6 +802,7 @@ class DimensionPluginForwardingTests(unittest.TestCase):
             "skyline",
             reference=None,
             dimensions=dimensions(3840, 2160),
+            animated_gif=False,
         )
         matcher.send.assert_not_awaited()
         matcher.finish.assert_awaited_once()

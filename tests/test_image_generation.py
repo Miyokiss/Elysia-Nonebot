@@ -6,11 +6,13 @@ import tempfile
 import types
 import unittest
 from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import nonebot
+from PIL import Image
 from tortoise import Tortoise
 
 try:
@@ -33,10 +35,12 @@ from src.plugins import image_generation as image_plugin
 PNG_BYTES = b"\x89PNG\r\n\x1a\nimage-data"
 
 
-def image_response(url: str = "https://api.test/v1/images/generations"):
+def image_response(
+    url: str = "https://api.test/v1/images/generations", *, content: bytes = PNG_BYTES
+):
     return httpx.Response(
         200,
-        json={"data": [{"b64_json": base64.b64encode(PNG_BYTES).decode()}]},
+        json={"data": [{"b64_json": base64.b64encode(content).decode()}]},
         request=httpx.Request("POST", url),
     )
 
@@ -498,6 +502,114 @@ class ImageRequestTests(unittest.TestCase):
         )
 
 
+class GifGenerationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.model = "Gateway/gpt-image-2.6"
+        self.service = image_api.ImageGenerationClient(
+            base_url="https://api.test",
+            api_key="test-key",
+            models=("doubao-seedream-test", "gpt-image-2", self.model),
+        )
+        with (
+            BytesIO() as output,
+            Image.new("RGB", (16, 16), "red") as first_frame,
+            Image.new("RGB", (16, 16), "blue") as second_frame,
+        ):
+            first_frame.save(
+                output,
+                "GIF",
+                save_all=True,
+                append_images=[second_frame],
+                duration=200,
+                loop=0,
+            )
+            self.gif = output.getvalue()
+
+    async def test_handler_routes_gif_to_gpt_and_sends_original_animation(self):
+        fake = FakePostClient([image_response(content=self.gif)])
+        matcher = types.SimpleNamespace(send=AsyncMock(), finish=AsyncMock())
+        event = types.SimpleNamespace(get_user_id=lambda: "gif-user")
+
+        prompt = "做一张小猫挥手的GIF动图"
+        with (
+            patch.object(image_plugin, "generate_image", matcher),
+            patch.object(image_plugin, "image_generation_client", self.service),
+            patch.object(image_api.httpx, "AsyncClient", return_value=fake),
+            patch.object(image_plugin, "reserve_user_request", return_value=0),
+            patch.object(
+                image_plugin, "reserve_daily_generation_usage",
+                AsyncMock(return_value=DailyQuotaStatus.ALLOWED),
+            ),
+            patch.object(
+                image_plugin, "_remaining_daily_quota_text",
+                AsyncMock(return_value="8 次"),
+            ),
+        ):
+            await image_plugin.handle_generate_image(event, Message(f"512x512 {prompt}"))
+
+        self.assertEqual(len(fake.calls), 1)
+        url, kwargs = fake.calls[0]
+        self.assertEqual(url, "https://api.test/v1/images/generations")
+        self.assertEqual(
+            kwargs["json"],
+            {
+                "model": self.model,
+                "prompt": prompt,
+                "size": "512x512",
+                "output_format": "gif",
+            },
+        )
+        attachment = matcher.send.await_args.args[0]
+        self.assertEqual(attachment.type, "file_image")
+        self.assertEqual(attachment.data["file_name"], "generated.gif")
+        self.assertEqual(attachment.data["content"], self.gif)
+        self.assertEqual(self.service.balancer.next_order()[0], "doubao-seedream-test")
+
+    async def test_reference_gif_uses_multipart_edit_with_auto_size(self):
+        response = httpx.Response(
+            200, headers={"content-type": "image/gif"}, content=self.gif,
+            request=httpx.Request("POST", "https://api.test/v1/images/edits"),
+        )
+        fake = FakePostClient([response])
+        reference = image_api.reference_image_from_bytes(PNG_BYTES)
+        with patch.object(image_api.httpx, "AsyncClient", return_value=fake):
+            result = await self.service.generate(
+                "做成GIF动图", reference=reference, animated_gif=True
+            )
+
+        url, kwargs = fake.calls[0]
+        self.assertTrue(url.endswith("/v1/images/edits"))
+        self.assertEqual(kwargs["data"]["model"], self.model)
+        self.assertEqual(kwargs["data"]["output_format"], "gif")
+        self.assertEqual(kwargs["data"]["size"], "auto")
+        self.assertEqual(kwargs["files"]["image"][1], PNG_BYTES)
+        self.assertEqual(result.content, self.gif)
+
+    async def test_gif_rejects_static_result_without_fallback(self):
+        fake = FakePostClient()
+        with patch.object(image_api.httpx, "AsyncClient", return_value=fake):
+            with self.assertRaisesRegex(image_api.ImageGenerationError, "未返回 GIF"):
+                await self.service.generate("小猫挥手", animated_gif=True)
+        self.assertEqual(len(fake.calls), 1)
+
+    async def test_gif_requires_2_6_and_valid_dimensions_before_api_call(self):
+        service = image_api.ImageGenerationClient(
+            base_url="https://api.test", api_key="test-key", models=("gpt-image-2",),
+        )
+        with patch.object(image_api.httpx, "AsyncClient") as client:
+            with self.assertRaisesRegex(
+                image_api.ImageGenerationConfigurationError, "GPT Image 2.6"
+            ):
+                await service.generate("小猫挥手", animated_gif=True)
+            with self.assertRaisesRegex(image_api.InvalidImageSizeError, "16px"):
+                await self.service.generate(
+                    "小猫挥手",
+                    dimensions=image_api.ImageDimensions(500, 512),
+                    animated_gif=True,
+                )
+        client.assert_not_called()
+
+
 class ImageResponseTests(unittest.TestCase):
     def test_base64_response_is_decoded(self):
         payload = image_api._extract_generation_payload(image_response())
@@ -592,6 +704,22 @@ class PluginParsingTests(unittest.TestCase):
 
         self.assertEqual(request.mode, image_plugin.ImageGenerationMode.NATURAL)
         self.assertEqual(request.prompt, "樱花树下的少女")
+
+    def test_gif_keyword_stays_in_prompt(self):
+        for command, prompt, animated_gif in (
+            ("512x512 做成小猫挥手的 gif", "做成小猫挥手的 gif", True),
+            ("512x512 做成小猫挥手的 GIF", "做成小猫挥手的 GIF", True),
+            ("做成GIF动图，小猫挥手", "做成GIF动图，小猫挥手", True),
+            ("画一个 gift box", "画一个 gift box", False),
+        ):
+            with self.subTest(command=command):
+                request = image_plugin.parse_generation_request(command)
+                self.assertEqual(request.prompt, prompt)
+                self.assertEqual(request.animated_gif, animated_gif)
+        selfie = image_plugin.parse_generation_request("自拍 GIF")
+        self.assertTrue(selfie.animated_gif)
+        self.assertEqual(selfie.mode, image_plugin.ImageGenerationMode.SELFIE)
+        self.assertEqual(selfie.prompt, "GIF")
 
     def test_attached_image_implicitly_selects_reference_mode(self):
         request = image_plugin.parse_generation_request(

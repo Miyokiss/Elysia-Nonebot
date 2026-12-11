@@ -35,6 +35,7 @@ animetrace_url = "https://api.animetrace.com/v1/search"
 # GPT 生图、Seedream 生图和生图助手可以指向不同的兼容端点并使用独立密钥。
 image_generation_gpt_base_url = "http://127.0.0.1:3000"
 image_generation_gpt_api_key = "<KEY>"
+# GIF 生图需配置支持 GIF 的 GPT Image 2.6 模型，如 gpt-image-2.6-flare。
 image_generation_gpt_model = "gpt-image-2"
 
 image_generation_seedream_base_url = "http://127.0.0.1:3000"
