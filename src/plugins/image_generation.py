@@ -71,6 +71,7 @@ from src.clover_sqlite.models.image_generation import (
     DailyQuotaStatus,
     ImageGenerationUsage,
 )
+from src.utils.qq_event_compat import find_reference_image_urls
 
 
 USAGE = (
@@ -802,58 +803,6 @@ def parse_generation_request(
 
     prompt, dimensions = _extract_requested_dimensions(value)
     return ImageGenerationRequest(mode, prompt, dimensions)
-
-
-def _image_urls(attachments) -> tuple[str, ...]:
-    urls: list[str] = []
-    seen: set[str] = set()
-    for attachment in attachments or ():
-        content_type = getattr(attachment, "content_type", None)
-        url = getattr(attachment, "url", None)
-        if (
-            (
-                content_type is None
-                or (
-                    isinstance(content_type, str)
-                    and content_type.lower().startswith("image/")
-                )
-            )
-            and isinstance(url, str)
-            and url
-            and url not in seen
-        ):
-            seen.add(url)
-            urls.append(url)
-    return tuple(urls)
-
-
-def _first_image_url(attachments) -> str | None:
-    return next(iter(_image_urls(attachments)), None)
-
-
-def find_reference_image_urls(event: MessageEvent) -> tuple[str, ...]:
-    current_urls = _image_urls(getattr(event, "attachments", None))
-    if current_urls:
-        return current_urls
-
-    referenced_urls = getattr(event, "_elysia_referenced_image_urls", ())
-    if isinstance(referenced_urls, tuple) and referenced_urls:
-        return referenced_urls
-
-    reply = getattr(event, "reply", None)
-    reply_urls = _image_urls(getattr(reply, "attachments", None))
-    if reply_urls:
-        return reply_urls
-
-    forwarded_urls = getattr(event, "_elysia_forwarded_image_urls", ())
-    if isinstance(forwarded_urls, tuple) and forwarded_urls:
-        return forwarded_urls
-
-    for reply_element in getattr(event, "msg_elements", None) or ():
-        reply_urls = _image_urls(getattr(reply_element, "attachments", None))
-        if reply_urls:
-            return reply_urls
-    return ()
 
 
 def find_reference_image_url(event: MessageEvent) -> str | None:

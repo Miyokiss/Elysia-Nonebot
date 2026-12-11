@@ -12,6 +12,7 @@ from nonebot import on_message
 from nonebot.rule import Rule, to_me
 from src.clover_openai import ai_chat
 from src.utils.Message import delete_msg
+from src.utils.qq_event_compat import find_reference_image_urls
 from src.utils.tts import MarkdownCleaner
 from src.clover_html.help import help_info_img
 from src.clover_sqlite.models.user import UserList
@@ -29,6 +30,7 @@ from nonebot.adapters.qq.exception import ActionFailed
 from nonebot.matcher import Matcher
 from src.providers.waf.llm_waf import LLMWAF
 from src.configs.path_config import temp_path, image_local_qq_image_path, AUDIO_PATH
+from src.providers.llm.Dify.Dify_API import DifyChatImageError, MAX_CHAT_IMAGES
 from src.providers.llm.Dify.base import DifyChatRole ,on_chat
 from src.providers.llm.elysiacmd import has_elysia_command_regex, elysia_command
 from src.providers.chat_admin.handler import ChatAdminHandler
@@ -341,7 +343,13 @@ text_list = [
 async def handle_Elysia_response(bot: Bot, message: MessageEvent, on_tts: bool = False):
     """Elysia Chat 响应"""
     user_id = message.get_user_id()
-    content = message.get_plaintext() or "空内容"
+    image_urls = find_reference_image_urls(message)
+    if len(image_urls) > MAX_CHAT_IMAGES:
+        await check.finish(f"单次最多发送 {MAX_CHAT_IMAGES} 张图片。")
+    content = message.get_plaintext()
+    if image_urls and content.strip() in {"", "[图片]"}:
+        content = "请看看我发的图片。"
+    content = content or "空内容"
     user_msg = await DifyChatRole.get_chat_role_by_user_id(user_id)
     if user_msg is None:
         # 发送等待回复
@@ -378,7 +386,8 @@ async def handle_Elysia_response(bot: Bot, message: MessageEvent, on_tts: bool =
                     await check.send("回答正确，欢迎您！舰长~"
                                      +"\nTips：如果在对话中遇到问题/错误/不想聊的话题/遇到胡言乱语，请尝试使用：/爱莉希雅 新的对话。"
                                      +"\n如果爱莉记住了些奇怪的东西可以使用：/爱莉希雅 新的记忆")
-                    content = "你好呀"
+                    if not image_urls:
+                        content = "你好呀"
             except asyncio.TimeoutError:
                 logger.info("AI 服务协议回复等待超时")
                 return
@@ -395,6 +404,7 @@ async def handle_Elysia_response(bot: Bot, message: MessageEvent, on_tts: bool =
         ban_info = await waf.get_ban_reason(user_id)
         if ban_info:
             await check.finish(f"您的AI Chat已被封禁：{ban_info}\n请联使用 /help 指令咨询管理员了解详情")
+    if user_msg is not None or image_urls:
         is_k, is_i = await waf.process(user_id, content)
         if is_k:
             logger.info("AI 对话输入被 WAF 拒绝")
@@ -402,7 +412,7 @@ async def handle_Elysia_response(bot: Bot, message: MessageEvent, on_tts: bool =
 
     async def _Elysia_Chat_task(bot, message):
         try:
-            result = await on_chat(user_id, content)
+            result = await on_chat(user_id, content, image_urls=image_urls)
             if result is None:
                 logger.error(f"API Chat R Data：结果为空")
                 await check.finish("Chat回复为空/已超时，请联系管理员处理...")
@@ -466,6 +476,8 @@ async def handle_Elysia_response(bot: Bot, message: MessageEvent, on_tts: bool =
                     await check.send(MessageSegment.file_audio(Path(output_silk_path)))
                     await delete_file(output_silk_path)
                     await delete_file(file_path)
+            elif image_urls:
+                await check.send(result)
             else:
                 openlist_file_url = await rustfs_api.get_download_url(object_key="Resources/614eac5c0a6f75a2beff6b428e1e4b80.png")
                 params = [
@@ -483,6 +495,8 @@ async def handle_Elysia_response(bot: Bot, message: MessageEvent, on_tts: bool =
                 asyncio.create_task(delete_msg(bot, message, sent_msg))
             await check.finish()
             
+        except DifyChatImageError as e:
+            await check.send(str(e))
         except Exception as e:
             if isinstance(e, FinishedException):
                 return

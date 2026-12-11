@@ -2,21 +2,23 @@ import uuid
 from datetime import datetime
 from typing import Dict, List, Optional
 from src.providers.llm.Dify import DifyChatRoleLog, DifyChatRole
-from src.providers.llm.Dify.Dify_API import DifyAPI
+from src.providers.llm.Dify.Dify_API import DifyAPI, DifyChatImageError
 from src.providers.memory.memobase.base import MemoBaseHandler
 from src.providers.llm.elysiacmd import parse_elysia, get_elysia_commands
 from nonebot import logger
 
 __name__ = "Dify_Base"
 
-async def _handle_new_user(user_id: str, content: str) -> str:
+async def _handle_new_user(user_id: str, content: str, image_urls: tuple[str, ...]) -> str:
     """处理新用户"""
     memory_id = str(uuid.uuid4())
     if not await MemoBaseHandler.create_user(uuid=memory_id):
         logger.error(f"用户 {user_id} 的 MemoBase UUID：{memory_id} 创建失败")
         return "系统错误，无法创建用户，请稍后再试~"
     
-    chat_msg = await DifyAPI.Post_chat_api(user_id=user_id, content=content, memory_id=memory_id)
+    chat_msg = await DifyAPI.Post_chat_api(
+        user_id=user_id, content=content, memory_id=memory_id, image_urls=image_urls
+    )
     # 响应有效性校验
     if chat_msg.get("error") or not chat_msg.get("content"):
         error_msg = f"API调用失败: {chat_msg.get('error', '未知错误')}"
@@ -25,7 +27,7 @@ async def _handle_new_user(user_id: str, content: str) -> str:
     is_session_id = chat_msg.get("session_id")
     r_msg = chat_msg.get("content")
     Edata = get_elysia_commands(r_msg)
-    like_value = parse_elysia(Edata,field = "like_value")
+    like_value = 100 if image_urls and Edata is None else parse_elysia(Edata, field="like_value")
 
     await DifyChatRoleLog.save_chat_log(
         user_id=user_id,
@@ -40,7 +42,9 @@ async def _handle_new_user(user_id: str, content: str) -> str:
     )
     return r_msg
 
-async def _handle_existing_user(user_id: str, content: str, user_msg) -> str:
+async def _handle_existing_user(
+    user_id: str, content: str, user_msg, image_urls: tuple[str, ...]
+) -> str:
     """处理已有用户"""
     try:
         memory_id = user_msg.memory_id
@@ -51,7 +55,8 @@ async def _handle_existing_user(user_id: str, content: str, user_msg) -> str:
             session_id=is_session_id,
             content=content,
             memory_id=memory_id,
-            Like_value=Like_value
+            Like_value=Like_value,
+            image_urls=image_urls,
         )
         
         # 响应有效性校验
@@ -69,6 +74,8 @@ async def _handle_existing_user(user_id: str, content: str, user_msg) -> str:
             assistant_content=r_msg
         )
         return r_msg
+    except DifyChatImageError:
+        raise
     except Exception as e:
         logger.exception(
             f"处理用户消息时发生异常: {str(e)}", 
@@ -76,19 +83,23 @@ async def _handle_existing_user(user_id: str, content: str, user_msg) -> str:
         )
         return None
 
-async def on_chat(user_id: str, content: str) -> Optional[str]:
+async def on_chat(
+    user_id: str, content: str, *, image_urls: tuple[str, ...] = ()
+) -> Optional[str]:
     """处理用户聊天请求"""
     try:
         user_msg = await DifyChatRole.get_chat_role_by_user_id(user_id)
         
         if user_msg is None:
-            r_msg = await _handle_new_user(user_id, content)
+            r_msg = await _handle_new_user(user_id, content, image_urls)
         else:
-            r_msg = await _handle_existing_user(user_id, content, user_msg)
+            r_msg = await _handle_existing_user(user_id, content, user_msg, image_urls)
             
         logger.info("Dify 对话处理成功")
         return r_msg
         
+    except DifyChatImageError:
+        raise
     except Exception as e:
         logger.error(
             f"Error processing chat for user {user_id}. "

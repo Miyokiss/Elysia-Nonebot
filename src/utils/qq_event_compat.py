@@ -46,6 +46,54 @@ def _http_url(value) -> str | None:
     return value
 
 
+def _attachment_image_urls(attachments) -> tuple[str, ...]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for attachment in attachments or ():
+        content_type = getattr(attachment, "content_type", None)
+        url = getattr(attachment, "url", None)
+        if (
+            (
+                content_type is None
+                or (
+                    isinstance(content_type, str)
+                    and content_type.lower().startswith("image/")
+                )
+            )
+            and isinstance(url, str)
+            and url
+            and url not in seen
+        ):
+            seen.add(url)
+            urls.append(url)
+    return tuple(urls)
+
+
+def find_reference_image_urls(event) -> tuple[str, ...]:
+    current_urls = _attachment_image_urls(getattr(event, "attachments", None))
+    if current_urls:
+        return current_urls
+
+    referenced_urls = getattr(event, REFERENCED_IMAGE_URLS_ATTR, ())
+    if isinstance(referenced_urls, tuple) and referenced_urls:
+        return referenced_urls
+
+    reply = getattr(event, "reply", None)
+    reply_urls = _attachment_image_urls(getattr(reply, "attachments", None))
+    if reply_urls:
+        return reply_urls
+
+    forwarded_urls = getattr(event, FORWARDED_IMAGE_URLS_ATTR, ())
+    if isinstance(forwarded_urls, tuple) and forwarded_urls:
+        return forwarded_urls
+
+    for reply_element in getattr(event, "msg_elements", None) or ():
+        reply_urls = _attachment_image_urls(getattr(reply_element, "attachments", None))
+        if reply_urls:
+            return reply_urls
+    return ()
+
+
 def _collect_image_attachments(
     attachments,
     *,
